@@ -12,22 +12,31 @@ Money flow (all amounts in INR)
   E2C    : Employee pays client                            -> reduces client pending AND employee cash
   E2R    : Employee returns cash to admin                  -> reduces employee cash
 
-Storage
-  * Default  : local SQLite file (fine for testing; Streamlit Cloud wipes it on reboot!)
-  * Live use : set DATABASE_URL in Streamlit secrets (free Supabase / Neon Postgres)
+Storage (first match wins)
+  * DATABASE_URL set            : external Postgres (Supabase / Neon)
+  * GITHUB_TOKEN + GITHUB_DATA_REPO set : data saved as commits in a PRIVATE GitHub repo
+  * Neither                     : local SQLite file (testing only; wiped on every redeploy!)
 """
 
+import base64
 import hashlib
 import hmac
+import json
+import os
 import secrets as pysecrets
+import tempfile
+import threading
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 
 import pandas as pd
+import requests
 import streamlit as st
 from sqlalchemy import (
     Boolean, Column, Date, DateTime, Float, Integer, MetaData, String, Table,
-    Text, create_engine, func, insert, select, update,
+    Text, create_engine, delete, func, insert, inspect, select, update,
+    text as sql_text,
 )
 
 # ----------------------------------------------------------------------------
@@ -156,6 +165,7 @@ users = Table(
     Column("full_name", String(120), nullable=False),
     Column("role", String(20), nullable=False),  # admin | employee
     Column("password", String(300), nullable=False),
+    Column("password_plain", String(300)),  # employees only, so the admin can see it
     Column("active", Boolean, nullable=False, default=True),
     Column("created_at", DateTime),
 )
@@ -202,6 +212,187 @@ def using_external_db() -> bool:
     return bool(get_secret("DATABASE_URL"))
 
 
+# ----------------------------------------------------------------------------
+# GitHub storage  (your data lives in a PRIVATE GitHub repo, one commit per save)
+# ----------------------------------------------------------------------------
+GITHUB_API = "https://api.github.com"
+TABLES = (users, clients, txns)
+
+
+def using_github() -> bool:
+    return (not using_external_db()) and bool(get_secret("GITHUB_TOKEN")) and bool(get_secret("GITHUB_DATA_REPO"))
+
+
+@st.cache_resource(show_spinner=False)
+def get_lock():
+    return threading.Lock()
+
+
+@st.cache_resource(show_spinner=False)
+def sync_state():
+    return {"dirty": False, "error": "", "last": None, "sha": None, "private": None}
+
+
+def _gh_cfg():
+    return (
+        str(get_secret("GITHUB_TOKEN")).strip(),
+        str(get_secret("GITHUB_DATA_REPO")).strip().strip("/"),
+        str(get_secret("GITHUB_DATA_BRANCH", "main")).strip(),
+        str(get_secret("GITHUB_DATA_PATH", "ledger_data.json")).strip().strip("/"),
+    )
+
+
+def _gh_headers(token: str, raw: bool = False) -> dict:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github.raw+json" if raw else "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def _gh_err(r) -> str:
+    try:
+        msg = r.json().get("message", "")
+    except Exception:
+        msg = ""
+    hint = ""
+    if r.status_code in (401, 403):
+        hint = " (token expired/wrong, or it lacks 'Contents: Read and write' permission)"
+    elif r.status_code == 404:
+        hint = " (repo name or branch is wrong, or the token has no access to that repo)"
+    return f"GitHub error {r.status_code}: {msg}{hint}"
+
+
+def gh_check_repo():
+    """The repo must exist and be reachable (public or private both work)."""
+    token, repo, _, _ = _gh_cfg()
+    r = requests.get(f"{GITHUB_API}/repos/{repo}", headers=_gh_headers(token), timeout=30)
+    if r.status_code != 200:
+        raise RuntimeError(_gh_err(r))
+    sync_state()["private"] = bool(r.json().get("private"))
+
+
+def gh_fetch():
+    """Return (file_text, sha); (None, None) if the data file does not exist yet."""
+    token, repo, branch, path = _gh_cfg()
+    url = f"{GITHUB_API}/repos/{repo}/contents/{path}"
+    r = requests.get(url, headers=_gh_headers(token), params={"ref": branch}, timeout=60)
+    if r.status_code == 404:
+        return None, None
+    if r.status_code != 200:
+        raise RuntimeError(_gh_err(r))
+    j = r.json()
+    if j.get("content"):
+        text = base64.b64decode(j["content"]).decode("utf-8")
+    else:  # files over 1 MB come back without inline content
+        r2 = requests.get(url, headers=_gh_headers(token, raw=True), params={"ref": branch}, timeout=120)
+        if r2.status_code != 200:
+            raise RuntimeError(_gh_err(r2))
+        text = r2.content.decode("utf-8")
+    return text, j.get("sha")
+
+
+def _gh_put(text: str):
+    token, repo, branch, path = _gh_cfg()
+    url = f"{GITHUB_API}/repos/{repo}/contents/{path}"
+    state = sync_state()
+    who = (st.session_state.get("user") or {}).get("full_name", "system")
+    body = {
+        "message": f"Ledger update by {who} - {now_ist():%d %b %Y %H:%M} IST",
+        "content": base64.b64encode(text.encode("utf-8")).decode("ascii"),
+        "branch": branch,
+    }
+    last = None
+    for _ in range(3):
+        b = dict(body)
+        if state.get("sha"):
+            b["sha"] = state["sha"]
+        r = requests.put(url, headers=_gh_headers(token), json=b, timeout=90)
+        if r.status_code in (200, 201):
+            state["sha"] = r.json()["content"]["sha"]
+            return
+        last = r
+        if r.status_code in (409, 422):  # stale / missing sha -> refresh and retry
+            _, state["sha"] = gh_fetch()
+            continue
+        break
+    raise RuntimeError(_gh_err(last))
+
+
+def _ser(v):
+    return v.isoformat() if hasattr(v, "isoformat") else v
+
+
+def _deser(col, v):
+    if v is None:
+        return None
+    if isinstance(col.type, DateTime):
+        return datetime.fromisoformat(v)
+    if isinstance(col.type, Date):
+        return date.fromisoformat(v)
+    return v
+
+
+def dump_all(engine) -> dict:
+    data = {}
+    with engine.connect() as conn:
+        for tbl in TABLES:
+            data[tbl.name] = [
+                {k: _ser(v) for k, v in row.items()}
+                for row in conn.execute(select(tbl).order_by(tbl.c.id)).mappings()
+            ]
+    return data
+
+
+def render_data(data: dict) -> str:
+    """One record per line, so every GitHub commit diff shows exactly what changed."""
+    parts = []
+    for tbl in TABLES:
+        rows = ",\n".join("  " + json.dumps(r, ensure_ascii=False) for r in data.get(tbl.name, []))
+        parts.append(f'"{tbl.name}": [\n{rows}\n]' if rows else f'"{tbl.name}": []')
+    saved = now_ist().isoformat(timespec="seconds")
+    return '{\n"version": 1,\n"saved_at": "%s",\n%s\n}\n' % (saved, ",\n".join(parts))
+
+
+def gh_load_into(engine) -> bool:
+    """Fill the working database from GitHub. Returns False if GitHub has no data yet.
+    Any error is raised on purpose: we must never start empty and overwrite real data."""
+    gh_check_repo()
+    text, sha = gh_fetch()
+    sync_state()["sha"] = sha
+    if not text or not text.strip():
+        return False
+    data = json.loads(text)
+    with engine.begin() as conn:
+        for tbl in TABLES:
+            rows = [{c.name: _deser(c, r.get(c.name)) for c in tbl.columns} for r in data.get(tbl.name, [])]
+            if rows:
+                conn.execute(insert(tbl), rows)
+    return True
+
+
+def sync_to_github(engine=None) -> bool:
+    if not using_github():
+        return True
+    state = sync_state()
+    try:
+        _gh_put(render_data(dump_all(engine or get_engine())))
+        state.update(dirty=False, error="", last=now_ist())
+        return True
+    except Exception as e:  # keep the data locally and retry on the next save
+        state.update(dirty=True, error=str(e)[:300])
+        return False
+
+
+@contextmanager
+def db_write():
+    """Every write goes through here: commit locally, then save to GitHub (one at a time)."""
+    with get_lock():
+        with get_engine().begin() as conn:
+            yield conn
+        sync_to_github()
+
+
 def hash_pw(pw: str, salt: str = None) -> str:
     salt = salt or pysecrets.token_hex(16)
     h = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), bytes.fromhex(salt), 200_000).hex()
@@ -226,18 +417,28 @@ def get_engine():
         elif url.startswith("postgresql://"):
             url = "postgresql+psycopg2://" + url[len("postgresql://"):]
         engine = create_engine(url, pool_pre_ping=True, pool_recycle=300)
+    elif using_github():
+        db_file = os.path.join(tempfile.mkdtemp(prefix="ledger_"), "ledger.db")
+        engine = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
     else:
         engine = create_engine("sqlite:///money_ledger.db", connect_args={"check_same_thread": False})
     meta.create_all(engine)
+    if "password_plain" not in [c["name"] for c in inspect(engine).get_columns("users")]:
+        with engine.begin() as conn:  # older databases: add the new column
+            conn.execute(sql_text("ALTER TABLE users ADD COLUMN password_plain VARCHAR(300)"))
+    github_mode = using_github()
+    had_remote_data = gh_load_into(engine) if github_mode else True
 
     # cash given to employees is final: clear any old "awaiting confirmation" flags
     with engine.begin() as conn:
         conn.execute(update(txns).where(txns.c.confirmed == False).values(confirmed=True))  # noqa: E712
 
     # first-run: create the admin account
+    created_admin = False
     with engine.begin() as conn:
         has_admin = conn.execute(select(func.count()).select_from(users).where(users.c.role == "admin")).scalar()
         if not has_admin:
+            created_admin = True
             conn.execute(insert(users).values(
                 username=str(get_secret("ADMIN_USERNAME", "admin")).strip().lower(),
                 full_name=str(get_secret("ADMIN_NAME", "Admin")),
@@ -246,6 +447,11 @@ def get_engine():
                 active=True,
                 created_at=now_ist(),
             ))
+
+    # first run on GitHub: create the data file so nothing is ever only in memory
+    if github_mode and (not had_remote_data or created_admin):
+        if not sync_to_github(engine):
+            raise RuntimeError(sync_state()["error"])
     return engine
 
 
@@ -306,7 +512,7 @@ def load_txns() -> pd.DataFrame:
 
 def add_txn(ttype, txn_date, amount, employee_id=0, client_id=0, commission=0.0,
             reference="", note="", created_by=0, confirmed=True):
-    with get_engine().begin() as conn:
+    with db_write() as conn:
         conn.execute(insert(txns).values(
             txn_date=txn_date, ttype=ttype, employee_id=int(employee_id), client_id=int(client_id),
             amount=round(float(amount), 2), commission=round(float(commission or 0), 2),
@@ -439,8 +645,11 @@ def change_password_box(user: dict):
         elif new != new2:
             st.error("New passwords do not match.")
         else:
-            with get_engine().begin() as conn:
-                conn.execute(update(users).where(users.c.id == user["id"]).values(password=hash_pw(new)))
+            with db_write() as conn:
+                vals = {"password": hash_pw(new)}
+                if user["role"] == "employee":
+                    vals["password_plain"] = new
+                conn.execute(update(users).where(users.c.id == user["id"]).values(**vals))
             st.success("Password updated.")
 
 
@@ -715,10 +924,32 @@ def admin_transactions(user):
                 if not reason.strip():
                     st.error("Please give a reason.")
                 else:
-                    with get_engine().begin() as conn:
+                    with db_write() as conn:
                         conn.execute(update(txns).where(txns.c.id == int(tid)).values(
                             voided=True, void_reason=reason.strip(), voided_by=user["id"], voided_at=now_ist()))
                     flash(f"Entry #{tid} voided.", "warning")
+                    st.rerun()
+
+    with st.expander("❌ Delete entries permanently (admin only)"):
+        st.caption("Unlike voiding, this removes the entry completely and it cannot be recovered. "
+                   "Tip: take a backup first (Reports & Backup). Use the filters above to find the entry.")
+        if v.empty:
+            st.write("No entries in this view.")
+        else:
+            dlab = {r["id"]: f"#{r['id']} · {r['txn_date']} · {r['type']} · {inr(r['amount'])} · "
+                             f"{r['client'] or r['employee']}{' · (voided)' if r['voided'] else ''}"
+                    for _, r in v.iterrows()}
+            del_ids = st.multiselect("Select entries to delete", v["id"].tolist(), format_func=lambda i: dlab[i])
+            sure = st.checkbox("I understand this cannot be undone", key="del_sure")
+            if st.button("Delete selected entries", type="primary", key="del_btn"):
+                if not del_ids:
+                    st.error("Select at least one entry.")
+                elif not sure:
+                    st.error("Please tick the confirmation box.")
+                else:
+                    with db_write() as conn:
+                        conn.execute(delete(txns).where(txns.c.id.in_([int(i) for i in del_ids])))
+                    flash(f"{len(del_ids)} entr{'y' if len(del_ids) == 1 else 'ies'} deleted permanently.", "warning")
                     st.rerun()
 
 
@@ -742,7 +973,7 @@ def admin_clients(user):
             elif not c.empty and name.strip().lower() in c["name"].str.lower().tolist():
                 st.error("A client with this name already exists.")
             else:
-                with get_engine().begin() as conn:
+                with db_write() as conn:
                     conn.execute(insert(clients).values(name=name.strip(), phone=phone.strip(), note=note.strip(),
                                                         active=True, created_at=now_ist()))
                 flash(f"Client '{name.strip()}' added.")
@@ -793,7 +1024,7 @@ def admin_clients(user):
             elif not other.empty:
                 st.error("Another client already has this name.")
             else:
-                with get_engine().begin() as conn:
+                with db_write() as conn:
                     conn.execute(update(clients).where(clients.c.id == int(cid)).values(
                         name=nn.strip(), phone=ph.strip(), active=act))
                 flash("Client updated.")
@@ -822,9 +1053,10 @@ def admin_employees(user):
             elif un_c in u["username"].str.lower().tolist():
                 st.error("This User ID already exists.")
             else:
-                with get_engine().begin() as conn:
+                with db_write() as conn:
                     conn.execute(insert(users).values(username=un_c, full_name=fn.strip(), role="employee",
-                                                      password=hash_pw(pw), active=True, created_at=now_ist()))
+                                                      password=hash_pw(pw), password_plain=pw,
+                                                      active=True, created_at=now_ist()))
                 flash(f"Employee '{fn.strip()}' created. Login: {un_c}")
                 st.rerun()
 
@@ -835,6 +1067,12 @@ def admin_employees(user):
     v = eb[["full_name", "username", "given", "paid_clients", "returned", "balance", "active"]].copy()
     v.columns = ["Employee", "User ID", "Received", "Paid to clients", "Returned", "Cash in hand", "Active"]
     show_df(v, money=["Received", "Paid to clients", "Returned", "Cash in hand"])
+
+    section("🔑 Employee login details")
+    pw_view = u[u["role"] == "employee"][["full_name", "username", "password_plain"]].copy()
+    pw_view["password_plain"] = pw_view["password_plain"].fillna("").replace("", "(not saved - reset it below)")
+    pw_view.columns = ["Employee", "User ID", "Password"]
+    show_df(pw_view)
 
     section("📄 Employee statement")
     eid = st.selectbox("Select employee", eb["id"].tolist(), format_func=lambda i: eb[eb["id"] == i]["full_name"].iloc[0])
@@ -861,7 +1099,8 @@ def admin_employees(user):
                     st.error("Password must be at least 6 characters.")
                     return
                 vals["password"] = hash_pw(npw)
-            with get_engine().begin() as conn:
+                vals["password_plain"] = npw
+            with db_write() as conn:
                 conn.execute(update(users).where(users.c.id == int(eid)).values(**vals))
             flash("Employee account updated.")
             st.rerun()
@@ -905,13 +1144,33 @@ def admin_reports(user):
 
 def admin_settings(user):
     hero("⚙️ Settings", "Account and storage")
+    show_flash()
     section("Storage")
     if using_external_db():
         st.success("✅ Connected to an external database (DATABASE_URL). Your data survives restarts and redeploys.")
+    elif using_github():
+        _, repo, branch, path = _gh_cfg()
+        s = sync_state()
+        if s["dirty"]:
+            st.error(f"⚠️ The last save to GitHub failed, so your newest changes are NOT backed up yet: {s['error']}")
+        else:
+            st.success(f"✅ Your data is stored in the private GitHub repo **{repo}** (file `{path}`, branch `{branch}`). "
+                       "Every change is saved as a commit, so the full history is kept there.")
+        if s.get("private") is False:
+            st.warning("This GitHub repo is **public**: anyone on the internet can read your clients, amounts and "
+                       "employee passwords, and could log in to this app with them.")
+        if s["last"]:
+            st.caption(f"Last saved to GitHub: {s['last']:%d %b %Y, %H:%M:%S} IST")
+        if st.button("🔄 Save to GitHub now"):
+            with get_lock():
+                ok = sync_to_github()
+            flash("Saved to GitHub." if ok else "Could not save to GitHub - see the message above.",
+                  "success" if ok else "error")
+            st.rerun()
     else:
         st.error("⚠️ Using a local SQLite file. On Streamlit Cloud this file is **erased** when the app restarts or "
-                 "is redeployed. Set DATABASE_URL in the app's Secrets before using for real business data "
-                 "(see README).")
+                 "is redeployed. Add the GITHUB_* settings (or DATABASE_URL) in the app's Secrets before using "
+                 "real business data.")
     change_password_box(user)
 
 
@@ -1057,7 +1316,8 @@ def main():
     try:
         get_engine()
     except Exception as e:
-        st.error("Could not connect to the database. Check DATABASE_URL in your Streamlit secrets.")
+        st.error("Could not open your data. Check the GITHUB_* (or DATABASE_URL) settings in your Streamlit Secrets. "
+                 "Nothing has been changed or overwritten.")
         st.exception(e)
         st.stop()
 
@@ -1082,6 +1342,9 @@ def main():
         me = row[row["id"] == user["id"]]
         if not me.empty and check_pw(DEFAULT_ADMIN_PASSWORD, me.iloc[0]["password"]):
             st.error("🔒 You are still using the default admin password. Change it now in Settings.")
+        if using_github() and sync_state()["dirty"]:
+            st.error("⚠️ The last save to GitHub failed - your newest changes are not backed up yet. "
+                     "Open Settings and press 'Save to GitHub now'. " + sync_state()["error"])
 
     pages[choice](user)
 
