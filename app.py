@@ -20,6 +20,7 @@ Storage (first match wins)
 
 import base64
 import hashlib
+import html as htmllib
 import hmac
 import json
 import os
@@ -613,10 +614,31 @@ def txn_view(t: pd.DataFrame) -> pd.DataFrame:
 
 
 def to_excel(sheets: dict) -> bytes:
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
     buf = BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         for name, df in sheets.items():
-            df.to_excel(xw, sheet_name=name[:31], index=False)
+            safe = name[:31]
+            df.to_excel(xw, sheet_name=safe, index=False)
+            ws = xw.sheets[safe]
+            fill = PatternFill("solid", fgColor="0F766E")
+            for cell in ws[1]:
+                cell.font = Font(bold=True, color="FFFFFF")
+                cell.fill = fill
+                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            ws.freeze_panes = "A2"
+            for i, col in enumerate(df.columns, start=1):
+                series = df[col]
+                width = max([len(str(col))] + [len(str(v)) for v in series.head(300)]) + 2
+                ws.column_dimensions[get_column_letter(i)].width = min(max(width, 10), 45)
+                if pd.api.types.is_float_dtype(series):
+                    for row in range(2, len(df) + 2):
+                        ws.cell(row=row, column=i).number_format = "#,##0.00"
+            if len(df) and str(df.iloc[-1, 0]) == "TOTAL":  # bold the totals row
+                for cell in ws[len(df) + 1]:
+                    cell.font = Font(bold=True)
     return buf.getvalue()
 
 
@@ -1106,40 +1128,314 @@ def admin_employees(user):
             st.rerun()
 
 
+# ----------------------------------------------------------------------------
+# Reports
+# ----------------------------------------------------------------------------
+def _sum(d: pd.DataFrame, types) -> float:
+    return float(d[d["ttype"].isin(types)]["amount"].sum()) if len(d) else 0.0
+
+
+def _money_cols(df: pd.DataFrame) -> list:
+    return [c for c in df.columns if pd.api.types.is_float_dtype(df[c])]
+
+
+def _with_total(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return df
+    total = {df.columns[0]: "TOTAL"}
+    for col in df.columns[1:]:
+        total[col] = float(df[col].sum()) if pd.api.types.is_float_dtype(df[col]) else ""
+    return pd.concat([df, pd.DataFrame([total])], ignore_index=True)
+
+
+def client_period_report(t: pd.DataFrame, c: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
+    """Ledger view per client: opening pending + new credit - payments = closing pending."""
+    a = t[~t["voided"]] if not t.empty else t
+    cols = ["Client", "Phone", "Opening Pending", "New Credit", "Paid by Me", "Paid by Employees",
+            "Total Paid", "Closing Pending"]
+    rows = []
+    for _, cl in c.iterrows():
+        x = a[a["client_id"] == cl["id"]] if len(a) else a
+        before = x[x["txn_date"] < start] if len(x) else x
+        within = x[(x["txn_date"] >= start) & (x["txn_date"] <= end)] if len(x) else x
+        opening = _sum(before, ["CREDIT"]) - _sum(before, ["A2C", "E2C"])
+        credit, pa, pe = _sum(within, ["CREDIT"]), _sum(within, ["A2C"]), _sum(within, ["E2C"])
+        rows.append({"Client": cl["name"], "Phone": cl["phone"] if isinstance(cl["phone"], str) else "",
+                     "Opening Pending": opening, "New Credit": credit, "Paid by Me": pa,
+                     "Paid by Employees": pe, "Total Paid": pa + pe,
+                     "Closing Pending": opening + credit - pa - pe})
+    return _with_total(pd.DataFrame(rows, columns=cols))
+
+
+def employee_period_report(t: pd.DataFrame, u: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
+    """Ledger view per employee: opening cash + received - paid - returned = closing cash."""
+    a = t[~t["voided"]] if not t.empty else t
+    cols = ["Employee", "User ID", "Opening Cash", "Received from Me", "Paid to Clients",
+            "Returned to Me", "Closing Cash"]
+    rows = []
+    for _, e in u.iterrows():
+        x = a[a["employee_id"] == e["id"]] if len(a) else a
+        before = x[x["txn_date"] < start] if len(x) else x
+        within = x[(x["txn_date"] >= start) & (x["txn_date"] <= end)] if len(x) else x
+        opening = _sum(before, ["A2E"]) - _sum(before, ["E2C", "E2R"])
+        rec, paid, ret = _sum(within, ["A2E"]), _sum(within, ["E2C"]), _sum(within, ["E2R"])
+        rows.append({"Employee": e["full_name"], "User ID": e["username"], "Opening Cash": opening,
+                     "Received from Me": rec, "Paid to Clients": paid, "Returned to Me": ret,
+                     "Closing Cash": opening + rec - paid - ret})
+    return _with_total(pd.DataFrame(rows, columns=cols))
+
+
+def employee_client_matrix(view: pd.DataFrame) -> pd.DataFrame:
+    """Rows = employees, columns = clients, cells = amount the employee paid to that client."""
+    p = view[view["ttype"] == "E2C"] if len(view) else view
+    if p.empty:
+        return pd.DataFrame()
+    m = p.pivot_table(index="employee", columns="client", values="amount", aggfunc="sum",
+                      fill_value=0.0, margins=True, margins_name="TOTAL")
+    m = m.reset_index().rename(columns={"employee": "Employee"})
+    m.columns.name = None
+    return m
+
+
+def group_summary(view: pd.DataFrame, by: str) -> pd.DataFrame:
+    """Totals per Date / Month / Client / Employee, split by transaction type."""
+    if view.empty:
+        return pd.DataFrame()
+    d = view.copy()
+    if by == "Date":
+        d["Group"] = d["txn_date"].astype(str)
+    elif by == "Month":
+        d["Group"] = d["txn_date"].map(lambda x: x.strftime("%Y-%m"))
+    elif by == "Client":
+        d["Group"] = d["client"].replace("", "- (no client)")
+    else:
+        d["Group"] = d["employee"].replace("", "- (no employee)")
+    piv = d.pivot_table(index="Group", columns="type", values="amount", aggfunc="sum", fill_value=0.0)
+    for col in SHORT.values():
+        if col not in piv.columns:
+            piv[col] = 0.0
+    piv = piv[list(SHORT.values())].astype(float)
+    piv["Total Paid to Clients"] = piv["Admin → Client"] + piv["Employee → Client"]
+    comm = d[d["ttype"] == "CREDIT"].groupby("Group")["commission"].sum()
+    piv["Commission"] = comm.reindex(piv.index).fillna(0.0).astype(float)
+    piv = piv.sort_index(ascending=(by != "Date")).reset_index()
+    piv.columns.name = None
+    return _with_total(piv.rename(columns={"Group": by}))
+
+
+def build_html_report(title: str, period: str, filters: str, kpis: list, tables: dict, by: str) -> str:
+    e = htmllib.escape
+
+    def tbl(df: pd.DataFrame) -> str:
+        if df is None or df.empty:
+            return "<p class='muted'>No data for this period.</p>"
+        money = set(_money_cols(df))
+        head = "".join(f"<th class='{'num' if c in money else ''}'>{e(str(c))}</th>" for c in df.columns)
+        body = []
+        for _, r in df.iterrows():
+            tds = []
+            for c in df.columns:
+                v = r[c]
+                if c in money:
+                    tds.append(f"<td class='num'>{inr(0.0 if pd.isna(v) else v)}</td>")
+                else:
+                    tds.append(f"<td>{e('' if v is None or (isinstance(v, float) and pd.isna(v)) else str(v))}</td>")
+            cls = " class='tot'" if str(r.iloc[0]) == "TOTAL" else ""
+            body.append(f"<tr{cls}>{''.join(tds)}</tr>")
+        return f"<table><thead><tr>{head}</tr></thead><tbody>{''.join(body)}</tbody></table>"
+
+    cards = "".join(f"<div class='k'><div class='kl'>{e(l)}</div><div class='kv'>{e(v)}</div></div>" for l, v in kpis)
+    sections = "".join(f"<h2>{e(name)}</h2>{tbl(df)}" for name, df in tables.items())
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>{e(title)}</title>
+<style>
+@page {{ size: A4 landscape; margin: 12mm; }}
+body {{ font-family: Segoe UI, Arial, sans-serif; color:#0f172a; margin: 24px; }}
+.head {{ background: linear-gradient(120deg,#0f766e,#1d4ed8); color:#fff; padding:18px 24px; border-radius:12px; }}
+.head h1 {{ margin:0; font-size:22px; }} .head p {{ margin:4px 0 0; opacity:.9; font-size:13px; }}
+.kpis {{ display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin:16px 0; }}
+.k {{ border:1px solid #cbd5e1; border-left:5px solid #1d4ed8; border-radius:8px; padding:10px 14px; }}
+.kl {{ font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:#64748b; }}
+.kv {{ font-size:19px; font-weight:700; margin-top:2px; }}
+h2 {{ font-size:15px; margin:22px 0 6px; padding-bottom:4px; border-bottom:2px solid #0f766e; }}
+table {{ border-collapse:collapse; width:100%; font-size:12px; }}
+th {{ background:#0f766e; color:#fff; text-align:left; padding:6px 8px; }}
+td {{ padding:5px 8px; border-bottom:1px solid #e2e8f0; }}
+tr:nth-child(even) td {{ background:#f8fafc; }}
+.num {{ text-align:right; white-space:nowrap; }}
+tr.tot td {{ font-weight:700; background:#e2e8f0 !important; border-top:2px solid #0f766e; }}
+.muted {{ color:#64748b; font-size:12px; }}
+.foot {{ margin-top:24px; font-size:11px; color:#64748b; }}
+button {{ padding:8px 16px; margin-bottom:12px; border:0; border-radius:8px; background:#1d4ed8; color:#fff; cursor:pointer; }}
+@media print {{ .noprint {{ display:none; }} body {{ margin:0; }} h2 {{ break-after:avoid; }} tr {{ break-inside:avoid; }} }}
+</style></head><body>
+<button class="noprint" onclick="window.print()">🖨️ Print / Save as PDF</button>
+<div class="head"><h1>{e(title)}</h1><p>{e(period)}{(' · ' + e(filters)) if filters else ''}</p></div>
+<div class="kpis">{cards}</div>
+<h2>Summary by {e(by)}</h2>{tbl(tables.get('__group__'))}
+{sections}
+<div class="foot">Generated on {now_ist():%d %b %Y, %H:%M} IST · {e(APP_NAME)}</div>
+</body></html>"""
+
+
+def period_picker(key: str):
+    today = today_ist()
+    options = ["Today", "Yesterday", "Last 7 days", "Last 30 days", "This month", "Last month",
+               "This financial year", "Custom"]
+    choice = st.selectbox("Period", options, index=3, key=f"{key}_period")
+    if choice == "Today":
+        return today, today
+    if choice == "Yesterday":
+        y = today - timedelta(days=1)
+        return y, y
+    if choice == "Last 7 days":
+        return today - timedelta(days=6), today
+    if choice == "Last 30 days":
+        return today - timedelta(days=29), today
+    if choice == "This month":
+        return today.replace(day=1), today
+    if choice == "Last month":
+        end = today.replace(day=1) - timedelta(days=1)
+        return end.replace(day=1), end
+    if choice == "This financial year":
+        start = date(today.year, 4, 1) if today.month >= 4 else date(today.year - 1, 4, 1)
+        return start, today
+    r = st.date_input("From - To", value=(today - timedelta(days=30), today), key=f"{key}_custom")
+    if isinstance(r, (tuple, list)) and len(r) == 2:
+        return r[0], r[1]
+    return None
+
+
 def admin_reports(user):
-    hero("📈 Reports & Backup", "Summaries and full data export")
+    hero("📈 Reports", "Client, employee and day-wise reports · Excel & printable downloads")
     t, u, c = load_txns(), load_users(), load_clients()
     if t.empty:
-        st.info("No data yet.")
-    else:
-        rng = date_range_input("Date range", "rep_rng", 30)
-        if rng is None:
-            st.info("Pick both start and end date.")
-            return
-        a = t[(~t["voided"]) & (t["txn_date"] >= rng[0]) & (t["txn_date"] <= rng[1])]
-        if a.empty:
-            st.info("No entries in this range.")
+        st.info("No data yet. Reports appear after you add entries.")
+        return
+
+    emps_all = u[u["role"] == "employee"]
+    f1, f2, f3 = st.columns([1.1, 1.5, 1.5])
+    with f1:
+        rng = period_picker("rep")
+    with f2:
+        sel_c = st.multiselect("Clients (leave empty = all)", c["name"].tolist() if not c.empty else [])
+    with f3:
+        sel_e = st.multiselect("Employees (leave empty = all)", emps_all["full_name"].tolist())
+    if rng is None:
+        st.info("Pick both a start and an end date.")
+        return
+    start, end = rng
+    c_f = c[c["name"].isin(sel_c)] if sel_c else c
+    u_f = emps_all[emps_all["full_name"].isin(sel_e)] if sel_e else emps_all
+
+    live = t[~t["voided"]]
+    view = live[(live["txn_date"] >= start) & (live["txn_date"] <= end)]
+    if sel_c:
+        view = view[view["client"].isin(sel_c)]
+    if sel_e:
+        view = view[view["employee"].isin(sel_e)]
+
+    cr = client_period_report(t, c_f, start, end) if not c_f.empty else pd.DataFrame()
+    er = employee_period_report(t, u_f, start, end) if not u_f.empty else pd.DataFrame()
+    mx = employee_client_matrix(view)
+    det = txn_view(view)
+
+    credits = _sum(view, ["CREDIT"])
+    paid = _sum(view, ["A2C", "E2C"])
+    given = _sum(view, ["A2E"])
+    returned = _sum(view, ["E2R"])
+    comm = float(view[view["ttype"] == "CREDIT"]["commission"].sum()) if len(view) else 0.0
+    closing = float(cr[cr["Client"] == "TOTAL"]["Closing Pending"].iloc[0]) if not cr.empty else 0.0
+
+    st.caption(f"📅 {start:%d %b %Y} to {end:%d %b %Y} · {len(view)} entries")
+    k1, k2, k3 = st.columns(3)
+    with k1:
+        card("New credit (due to clients)", inr(credits), "In this period", "info")
+    with k2:
+        card("Paid to clients", inr(paid), "Direct + via employees", "good")
+    with k3:
+        card("Pending to pay (closing)", inr(closing), f"As on {end:%d %b %Y}", "bad" if closing > 0 else "good")
+    st.write("")
+    k4, k5, k6 = st.columns(3)
+    with k4:
+        card("Given to employees", inr(given), "Cash handed out", "warn")
+    with k5:
+        card("Returned by employees", inr(returned), "Cash back to you", "neutral")
+    with k6:
+        card("Commission earned", inr(comm), "On credits in this period", "good")
+
+    st.write("")
+    by = st.radio("Summary grouped by", ["Date", "Month", "Client", "Employee"], horizontal=True)
+    gs = group_summary(view, by)
+
+    kpi_rows = [("New credit (due to clients)", credits), ("Paid to clients", paid),
+                ("Pending to pay (closing)", closing), ("Given to employees", given),
+                ("Returned by employees", returned), ("Commission earned", comm)]
+    sheets = {
+        "Summary": pd.DataFrame(kpi_rows, columns=["Item", "Amount"]).astype({"Amount": float}),
+        f"By {by}": gs, "Client-wise": cr, "Employee-wise": er, "Who paid whom": mx, "Detailed": det,
+    }
+    html_doc = build_html_report(
+        f"{APP_NAME} - Report", f"{start:%d %b %Y} to {end:%d %b %Y}",
+        ("Clients: " + ", ".join(sel_c) if sel_c else "") + (" · " if sel_c and sel_e else "") +
+        ("Employees: " + ", ".join(sel_e) if sel_e else ""),
+        [(l, inr(v)) for l, v in kpi_rows],
+        {"__group__": gs, "Client-wise (opening → closing pending)": cr,
+         "Employee-wise (opening → closing cash)": er,
+         "Who paid whom (employee → client)": mx, "Detailed transactions": det}, by)
+
+    d1, d2, _sp = st.columns([1, 1.3, 2])
+    with d1:
+        st.download_button("⬇️ Excel report", to_excel({k: v for k, v in sheets.items() if v is not None}),
+                           file_name=f"report_{start}_to_{end}.xlsx", type="primary",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    with d2:
+        st.download_button("🖨️ Printable report (HTML → PDF)", html_doc.encode("utf-8"),
+                           file_name=f"report_{start}_to_{end}.html", mime="text/html",
+                           help="Open the file, then press Print / Save as PDF.")
+
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(
+        [f"📅 By {by}", "🧾 Client-wise", "👷 Employee-wise", "🔀 Who paid whom", "📋 Detailed"])
+    with tab1:
+        if gs.empty:
+            st.info("No entries in this period.")
         else:
-            section("Day-wise summary")
-            piv = a.pivot_table(index="txn_date", columns="type", values="amount", aggfunc="sum", fill_value=0)
-            piv["Commission"] = a[a["ttype"] == "CREDIT"].groupby("txn_date")["commission"].sum().reindex(piv.index).fillna(0)
-            piv = piv.sort_index(ascending=False).reset_index().rename(columns={"txn_date": "Date"})
-            show_df(piv, money=[x for x in piv.columns if x != "Date"])
-            section("Totals for the range")
-            tot = a.groupby("type")["amount"].agg(["count", "sum"]).reset_index()
-            tot.columns = ["Type", "Entries", "Amount"]
-            show_df(tot, money=["Amount"])
+            show_df(gs, money=_money_cols(gs))
+    with tab2:
+        st.caption("Opening = pending before the start date · Closing = pending on the end date "
+                   "(always calculated from all entries).")
+        if cr.empty:
+            st.info("No clients.")
+        else:
+            show_df(cr, money=_money_cols(cr))
+    with tab3:
+        st.caption("Opening = cash in hand before the start date · Closing = cash in hand on the end date.")
+        if er.empty:
+            st.info("No employees.")
+        else:
+            show_df(er, money=_money_cols(er))
+    with tab4:
+        st.caption("How much each employee paid to each client in this period.")
+        if mx.empty:
+            st.info("No employee-to-client payments in this period.")
+        else:
+            show_df(mx, money=_money_cols(mx))
+    with tab5:
+        if det.empty:
+            st.info("No entries in this period.")
+        else:
+            show_df(det, money=["Amount", "Commission"], height=460)
 
     section("💾 Full backup")
-    st.caption("Download this regularly. It contains every transaction, client and employee balance.")
-    sheets = {
+    st.caption("Everything, all dates. Download this regularly.")
+    full = {
         "Transactions": txn_view(t),
         "Client balances": client_balances(t, c).drop(columns=["id"], errors="ignore") if not c.empty else pd.DataFrame(),
-        "Employee balances": employee_balances(t, u).drop(columns=["id"], errors="ignore"),
+        "Employee balances": employee_balances(t, u).drop(columns=["id", "unconfirmed"], errors="ignore"),
     }
-    st.download_button("⬇️ Download complete backup (Excel)", to_excel(sheets),
+    st.download_button("⬇️ Download complete backup (Excel)", to_excel(full),
                        file_name=f"moneyflow_backup_{today_ist()}.xlsx",
-                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
 def admin_settings(user):
