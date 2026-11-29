@@ -387,7 +387,10 @@ def show_flash():
 
 def show_df(df: pd.DataFrame, money=(), height=None):
     cfg = {c: st.column_config.NumberColumn(c, format="₹ %.2f") for c in money if c in df.columns}
-    st.dataframe(df, hide_index=True, column_config=cfg, height=height)
+    kwargs = {"hide_index": True, "column_config": cfg}
+    if height:  # newer Streamlit rejects height=None, so only pass it when set
+        kwargs["height"] = height
+    st.dataframe(df, **kwargs)
 
 
 def txn_view(t: pd.DataFrame) -> pd.DataFrame:
