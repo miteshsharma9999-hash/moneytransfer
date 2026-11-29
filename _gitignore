@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# NEVER upload your data or passwords to GitHub
+*.db
+*.sqlite
+*.sqlite3
+.streamlit/secrets.toml
+secrets.toml
+*.xlsx
