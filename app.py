@@ -3,7 +3,7 @@ MoneyFlow Ledger  -  Money-transfer business manager
 -----------------------------------------------------
 Roles
   * Admin    : sees everything, manages clients / employees, voids wrong entries
-  * Employee : records payments made to clients, confirms cash received from admin
+  * Employee : records payments made to clients and cash returned (cash given by admin is final)
 
 Money flow (all amounts in INR)
   CREDIT : amount that must be paid to a client            -> client "Due"
@@ -230,6 +230,10 @@ def get_engine():
         engine = create_engine("sqlite:///money_ledger.db", connect_args={"check_same_thread": False})
     meta.create_all(engine)
 
+    # cash given to employees is final: clear any old "awaiting confirmation" flags
+    with engine.begin() as conn:
+        conn.execute(update(txns).where(txns.c.confirmed == False).values(confirmed=True))  # noqa: E712
+
     # first-run: create the admin account
     with engine.begin() as conn:
         has_admin = conn.execute(select(func.count()).select_from(users).where(users.c.role == "admin")).scalar()
@@ -294,8 +298,6 @@ def load_txns() -> pd.DataFrame:
     def status(r):
         if r["voided"]:
             return "❌ Voided"
-        if r["ttype"] == "A2E" and not r["confirmed"]:
-            return "⏳ Awaiting employee confirmation"
         return "✅ OK"
 
     t["status"] = t.apply(status, axis=1)
@@ -534,8 +536,6 @@ def admin_dashboard(user):
     # alerts
     alerts = []
     if not eb.empty:
-        for _, r in eb[eb["unconfirmed"] > 0].iterrows():
-            alerts.append(f"⏳ **{r['full_name']}** has not yet confirmed receiving {inr(r['unconfirmed'])}.")
         for _, r in eb[eb["balance"] < -0.005].iterrows():
             alerts.append(f"🚨 **{r['full_name']}** has paid {inr(-r['balance'])} more than received from you - please check.")
     if not cb.empty:
@@ -638,10 +638,6 @@ def admin_new_entry(user):
             if ttype == "CREDIT":
                 commission = st.number_input("My commission / charge (₹)", min_value=0.0, step=10.0, format="%.2f")
             ref = st.text_input("Reference / UTR / Receipt no. (optional)")
-            received = True
-            if ttype == "A2E":
-                received = st.checkbox("Employee has already received it", value=False,
-                                       help="Leave unchecked - the employee will confirm from his login.")
         note = st.text_area("Note (optional)", height=80)
         submit = st.form_submit_button("💾 Save entry", type="primary")
 
@@ -649,7 +645,7 @@ def admin_new_entry(user):
         if amount <= 0:
             st.error("Amount must be greater than zero.")
         else:
-            add_txn(ttype, d, amount, emp_id, cli_id, commission, ref, note, user["id"], confirmed=received)
+            add_txn(ttype, d, amount, emp_id, cli_id, commission, ref, note, user["id"], confirmed=True)
             flash(f"Saved: {SHORT[ttype]} · {inr(amount)}")
             st.rerun()
 
@@ -836,9 +832,9 @@ def admin_employees(user):
     if eb.empty:
         return
     section("Cash position")
-    v = eb[["full_name", "username", "given", "paid_clients", "returned", "balance", "unconfirmed", "active"]].copy()
-    v.columns = ["Employee", "User ID", "Received", "Paid to clients", "Returned", "Cash in hand", "Awaiting confirmation", "Active"]
-    show_df(v, money=["Received", "Paid to clients", "Returned", "Cash in hand", "Awaiting confirmation"])
+    v = eb[["full_name", "username", "given", "paid_clients", "returned", "balance", "active"]].copy()
+    v.columns = ["Employee", "User ID", "Received", "Paid to clients", "Returned", "Cash in hand", "Active"]
+    show_df(v, money=["Received", "Paid to clients", "Returned", "Cash in hand"])
 
     section("📄 Employee statement")
     eid = st.selectbox("Select employee", eb["id"].tolist(), format_func=lambda i: eb[eb["id"] == i]["full_name"].iloc[0])
@@ -941,23 +937,6 @@ def employee_dashboard(user):
         card("Paid to clients", inr(me["paid_clients"]), "", "good")
     with c4:
         card("Returned to admin", inr(me["returned"]), "", "neutral")
-
-    if not t.empty:
-        pend = t[(~t["voided"]) & (t["ttype"] == "A2E") & (t["employee_id"] == user["id"]) & (~t["confirmed"])]
-        if not pend.empty:
-            section("⏳ Please confirm cash received")
-            for _, r in pend.iterrows():
-                a1, a2 = st.columns([4, 1])
-                with a1:
-                    st.warning(f"#{r['id']} · {r['txn_date']} · **{inr(r['amount'])}** from admin"
-                               + (f" · {r['note']}" if r["note"] else ""))
-                with a2:
-                    if st.button("✅ I received it", key=f"cf_{r['id']}"):
-                        with get_engine().begin() as conn:
-                            conn.execute(update(txns).where((txns.c.id == int(r["id"])) &
-                                                            (txns.c.employee_id == user["id"])).values(confirmed=True))
-                        flash(f"Confirmed receipt of {inr(r['amount'])}.")
-                        st.rerun()
 
     section("🧾 Client pending amounts")
     if c.empty:
