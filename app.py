@@ -238,7 +238,7 @@ def _gh_cfg():
     return (
         str(get_secret("GITHUB_TOKEN")).strip(),
         str(get_secret("GITHUB_DATA_REPO")).strip().strip("/"),
-        str(get_secret("GITHUB_DATA_BRANCH", "main")).strip(),
+        str(get_secret("GITHUB_DATA_BRANCH", "ledger-data")).strip(),
         str(get_secret("GITHUB_DATA_PATH", "ledger_data.json")).strip().strip("/"),
     )
 
@@ -266,11 +266,26 @@ def _gh_err(r) -> str:
 
 def gh_check_repo():
     """The repo must exist and be reachable (public or private both work)."""
-    token, repo, _, _ = _gh_cfg()
+    token, repo, branch, _ = _gh_cfg()
     r = requests.get(f"{GITHUB_API}/repos/{repo}", headers=_gh_headers(token), timeout=30)
     if r.status_code != 200:
         raise RuntimeError(_gh_err(r))
-    sync_state()["private"] = bool(r.json().get("private"))
+    info = r.json()
+    sync_state()["private"] = bool(info.get("private"))
+
+    # Data lives on its own branch, so saving never touches (or restarts) the app's main branch.
+    rb = requests.get(f"{GITHUB_API}/repos/{repo}/branches/{branch}", headers=_gh_headers(token), timeout=30)
+    if rb.status_code == 404:
+        default = info.get("default_branch", "main")
+        rr = requests.get(f"{GITHUB_API}/repos/{repo}/git/ref/heads/{default}", headers=_gh_headers(token), timeout=30)
+        if rr.status_code != 200:
+            raise RuntimeError(_gh_err(rr) + " - the repository needs at least one file (add a README).")
+        mk = requests.post(f"{GITHUB_API}/repos/{repo}/git/refs", headers=_gh_headers(token), timeout=30,
+                           json={"ref": f"refs/heads/{branch}", "sha": rr.json()["object"]["sha"]})
+        if mk.status_code not in (200, 201):
+            raise RuntimeError(_gh_err(mk))
+    elif rb.status_code != 200:
+        raise RuntimeError(_gh_err(rb))
 
 
 def gh_fetch():
@@ -1608,19 +1623,57 @@ EMP_PAGES = {
 }
 
 
+def setup_required_view():
+    hero("⚠️ One-time setup needed", "Your data is not being saved permanently yet")
+    st.error("Right now the app has **no permanent storage**. Anything you enter is erased every time the app "
+             "restarts or you update the code on GitHub. That is why your earlier entries disappeared.")
+    st.markdown(
+        """
+**Fix it in 3 steps (about 5 minutes):**
+
+1. **Create a token** - GitHub → profile picture → Settings → Developer settings → Personal access tokens →
+   *Fine-grained tokens* → Generate new token. Choose **Only select repositories** → your `moneytransfer` repo,
+   then Repository permissions → **Contents: Read and write**. Copy the token.
+2. **Paste it into Streamlit** - open your app → *Manage app* → *Settings* → *Secrets* and paste:
+```
+ADMIN_USERNAME = "yourname"
+ADMIN_PASSWORD = "a-long-password"
+ADMIN_NAME = "Owner"
+GITHUB_TOKEN = "github_pat_xxxxxxxx"
+GITHUB_DATA_REPO = "miteshsharma9999-hash/moneytransfer"
+```
+3. **Save and reboot the app.** Your data is stored on a separate branch called `ledger-data` in that repo
+   (file `ledger_data.json`). It is created automatically, and saving never restarts your app.
+        """
+    )
+    st.info("Why a token? GitHub only lets an app write into a repository if it proves who it is - even for a public repo.")
+    if st.button("Continue in TEST mode (data will be erased)"):
+        st.session_state["allow_local"] = True
+        st.rerun()
+
+
 def main():
     try:
         get_engine()
     except Exception as e:
-        st.error("Could not open your data. Check the GITHUB_* (or DATABASE_URL) settings in your Streamlit Secrets. "
-                 "Nothing has been changed or overwritten.")
-        st.exception(e)
+        st.error("Could not open your data, so nothing was loaded or overwritten. "
+                 "Check the GITHUB_* (or DATABASE_URL) values in your Streamlit Secrets.")
+        st.code(str(e) or repr(e))
         st.stop()
+
+    local_only = not using_external_db() and not using_github()
+    if local_only and not st.session_state.get("allow_local") and not st.session_state.get("user"):
+        setup_required_view()
+        return
 
     user = st.session_state.get("user")
     if not user:
         login_view()
         return
+
+    if local_only:
+        st.error("⚠️ TEST MODE: nothing you enter here is saved permanently. It will all be erased when the app "
+                 "restarts. Finish the GitHub setup (see Settings) before using real data.")
 
     pages = ADMIN_PAGES if user["role"] == "admin" else EMP_PAGES
     with st.sidebar:
