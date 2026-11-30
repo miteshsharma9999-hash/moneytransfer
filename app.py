@@ -273,19 +273,30 @@ def gh_check_repo():
     info = r.json()
     sync_state()["private"] = bool(info.get("private"))
 
-    # Data lives on its own branch, so saving never touches (or restarts) the app's main branch.
+    gh_ensure_branch(info.get("default_branch", "main"))
+
+
+def gh_ensure_branch(default: str = None):
+    """Data lives on its own branch, so saving never touches (or restarts) the app's main branch.
+    Creates the branch from the default branch when it is missing."""
+    token, repo, branch, _ = _gh_cfg()
     rb = requests.get(f"{GITHUB_API}/repos/{repo}/branches/{branch}", headers=_gh_headers(token), timeout=30)
-    if rb.status_code == 404:
-        default = info.get("default_branch", "main")
-        rr = requests.get(f"{GITHUB_API}/repos/{repo}/git/ref/heads/{default}", headers=_gh_headers(token), timeout=30)
-        if rr.status_code != 200:
-            raise RuntimeError(_gh_err(rr) + " - the repository needs at least one file (add a README).")
-        mk = requests.post(f"{GITHUB_API}/repos/{repo}/git/refs", headers=_gh_headers(token), timeout=30,
-                           json={"ref": f"refs/heads/{branch}", "sha": rr.json()["object"]["sha"]})
-        if mk.status_code not in (200, 201):
-            raise RuntimeError(_gh_err(mk))
-    elif rb.status_code != 200:
+    if rb.status_code == 200:
+        return
+    if rb.status_code != 404:
         raise RuntimeError(_gh_err(rb))
+    if not default:
+        ri = requests.get(f"{GITHUB_API}/repos/{repo}", headers=_gh_headers(token), timeout=30)
+        if ri.status_code != 200:
+            raise RuntimeError(_gh_err(ri))
+        default = ri.json().get("default_branch", "main")
+    rr = requests.get(f"{GITHUB_API}/repos/{repo}/git/ref/heads/{default}", headers=_gh_headers(token), timeout=30)
+    if rr.status_code != 200:
+        raise RuntimeError(_gh_err(rr) + " - the repository needs at least one file (add a README).")
+    mk = requests.post(f"{GITHUB_API}/repos/{repo}/git/refs", headers=_gh_headers(token), timeout=30,
+                       json={"ref": f"refs/heads/{branch}", "sha": rr.json()["object"]["sha"]})
+    if mk.status_code not in (200, 201, 422):  # 422 = it already exists (created a moment ago)
+        raise RuntimeError(_gh_err(mk))
 
 
 def gh_fetch():
@@ -319,7 +330,8 @@ def _gh_put(text: str):
         "branch": branch,
     }
     last = None
-    for _ in range(3):
+    healed = False
+    for _ in range(4):
         b = dict(body)
         if state.get("sha"):
             b["sha"] = state["sha"]
@@ -328,6 +340,11 @@ def _gh_put(text: str):
             state["sha"] = r.json()["content"]["sha"]
             return
         last = r
+        if r.status_code == 404 and not healed:  # data branch missing (deleted?) -> recreate it and retry
+            gh_ensure_branch()
+            state["sha"] = None
+            healed = True
+            continue
         if r.status_code in (409, 422):  # stale / missing sha -> refresh and retry
             _, state["sha"] = gh_fetch()
             continue
